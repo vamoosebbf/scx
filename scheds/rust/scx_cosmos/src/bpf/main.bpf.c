@@ -26,15 +26,6 @@ char _license[] SEC("license") = "GPL";
 #define MAX_GPUS	32
 
 /*
- * Shared DSQ used to schedule tasks in deadline mode when the system is
- * saturated.
- *
- * When system is not saturated tasks will be dispatched to the local DSQ
- * in round-robin mode.
- */
-#define SHARED_DSQ		0
-
-/*
  * Thresholds for applying hysteresis to CPU performance scaling:
  *  - CPUFREQ_LOW_THRESH: below this level, reduce performance to minimum
  *  - CPUFREQ_HIGH_THRESH: above this level, raise performance to maximum
@@ -475,11 +466,23 @@ struct {
 } wakeup_timer SEC(".maps");
 
 /*
- * Return the global system shared DSQ.
+ * Return the DSQ id for the per-CPU queue of @cpu.
  */
-static inline u64 shared_dsq(s32 cpu)
+static inline u64 cpu_dsq(s32 cpu)
 {
-	return numa_enabled ? cpu_node(cpu) : SHARED_DSQ;
+	return cpu;
+}
+
+/*
+ * Return the DSQ id for the node (or global shared) queue of @cpu.
+ */
+static inline u64 node_dsq(s32 cpu)
+{
+	int node = numa_enabled ? cpu_node(cpu) : 0;
+
+	if (node < 0)
+		node = 0;
+	return nr_cpu_ids + node;
 }
 
 /*
@@ -537,6 +540,40 @@ static s32 pick_cpu_on_gpu_node(const struct task_struct *p, int node,
 static inline bool is_pcpu_task(const struct task_struct *p)
 {
 	return p->nr_cpus_allowed == 1 || is_migration_disabled(p);
+}
+
+/*
+ * Return true if @p still wants to run, false otherwise.
+ */
+static inline bool is_task_queued(const struct task_struct *p)
+{
+	return p->scx.flags & SCX_TASK_QUEUED;
+}
+
+/*
+ * Return true if @p1's deadline is less than @p2's deadline, false
+ * otherwise.
+ */
+static inline bool
+is_deadline_min(const struct task_struct *p1, const struct task_struct *p2)
+{
+	if (!p1)
+		return false;
+	if (!p2)
+		return true;
+
+	return p1->scx.dsq_vtime < p2->scx.dsq_vtime;
+}
+
+/*
+ * Consume and dispatch the first task from @dsq_id to the local DSQ.
+ */
+static bool consume_first_task(u64 dsq_id, struct task_struct *p)
+{
+	if (!p)
+		return false;
+
+	return scx_bpf_dsq_move_to_local(dsq_id);
 }
 
 /*
@@ -1024,6 +1061,24 @@ static inline bool is_primary_cpu(s32 cpu)
 }
 
 /*
+ * Return true if the task can keep running on its current CPU from
+ * ops.dispatch(), false if the task should migrate.
+ */
+static bool keep_running(const struct task_struct *p, s32 cpu)
+{
+	if (!is_task_queued(p))
+		return false;
+
+	if (is_pcpu_task(p))
+		return true;
+
+	if (avoid_smt && is_smt_contended(cpu))
+		return false;
+
+	return is_primary_cpu(cpu);
+}
+
+/*
  * Look for the least busy cpu based on perf_event count. Look within the
  * same LLC as prev_cpu, otherwise this optimization becomes too expensive
  * due to the cost of cross-LLC cache misses.
@@ -1123,23 +1178,23 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 		__sync_fetch_and_add(&nr_event_dispatches, 1);
 		new_cpu = pick_least_busy_event_cpu(p, prev_cpu, tctx);
 		if (new_cpu >= 0) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p), 0);
+			scx_bpf_dsq_insert_vtime(p, cpu_dsq(new_cpu), task_slice(p),
+						task_dl(p, tctx), 0);
 			return new_cpu;
 		}
 	}
 
 	/*
-	 * Try to find an idle CPU and dispatch the task directly to the
-	 * target CPU.
-	 *
-	 * Since we only use local DSQs, there's no reason to bounce the
-	 * task to ops.enqueue(). Dispatching directly from here, even if
-	 * we can't find an idle CPU, allows to save some locking overhead.
+	 * Try to find an idle CPU and dispatch to the per-CPU DSQ.
+	 * Otherwise when CPU is not busy, queue on prev_cpu's per-CPU DSQ.
 	 */
 	cpu = pick_idle_cpu(p, prev_cpu, is_this_cpu_allowed ? this_cpu : -1,
 			    wake_flags, false);
-	if (cpu >= 0 || !is_busy)
+	if (cpu >= 0)
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p), 0);
+	else if (!is_busy)
+		scx_bpf_dsq_insert_vtime(p, cpu_dsq(prev_cpu), task_slice(p),
+					task_dl(p, tctx), 0);
 
 	return cpu >= 0 ? cpu : prev_cpu;
 }
@@ -1168,7 +1223,8 @@ void BPF_STRUCT_OPS(cosmos_tick, struct task_struct *p)
 		s32 cpu = scx_bpf_task_cpu(p);
 		bool smt_contention = avoid_smt && is_smt_contended(cpu);
 		bool cpu_busy = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
-				scx_bpf_dsq_nr_queued(shared_dsq(cpu));
+				scx_bpf_dsq_nr_queued(cpu_dsq(cpu)) ||
+				scx_bpf_dsq_nr_queued(node_dsq(cpu));
 
 		if (smt_contention || (is_cpu_busy(cpu) && cpu_busy))
 			p->scx.slice = 0;
@@ -1201,7 +1257,7 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 		if (cpu >= 0) {
 			__sync_fetch_and_add(&nr_gpu_dispatches, 1);
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
-					   task_slice(p), enq_flags);
+					   task_slice(p), 0);
 			if (cpu != prev_cpu || !scx_bpf_task_running(p))
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return;
@@ -1210,35 +1266,32 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 
 	/*
 	 * Attempt to immediately dispatch sticky event-heavy tasks to the
-	 * same CPU.
+	 * same CPU's per-CPU DSQ.
 	 */
 	if (is_sticky_event_heavy(tctx) &&
 	    (is_primary_cpu(prev_cpu) || is_pcpu_task(p))) {
-		const struct task_struct *q = __COMPAT_scx_bpf_dsq_peek(shared_dsq(prev_cpu));
-
 		/*
 		 * If a per-CPU task is waiting to acquire the CPU, skip
 		 * direct dispatch to prevent starvation.
 		 */
-		if (!q || q->nr_cpus_allowed > 1) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p), enq_flags);
-			__sync_fetch_and_add(&nr_ev_sticky_dispatches, 1);
+		scx_bpf_dsq_insert_vtime(p, cpu_dsq(prev_cpu), task_slice(p),
+					task_dl(p, tctx), enq_flags);
+		__sync_fetch_and_add(&nr_ev_sticky_dispatches, 1);
 
-			if (!scx_bpf_task_running(p))
-				scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
-			return;
-		}
+		if (!scx_bpf_task_running(p))
+			scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
+		return;
 	}
 
 	/*
-	 * Immediately dispatch migration event-heavy tasks to a new CPU
-	 * (if the task is allowed to migrate).
+	 * Immediately dispatch migration event-heavy tasks to a new CPU's
+	 * per-CPU DSQ (if the task is allowed to migrate).
 	 */
 	if (is_event_heavy(tctx) && !is_pcpu_task(p)) {
 		new_cpu = pick_least_busy_event_cpu(p, prev_cpu, tctx);
 		if (new_cpu >= 0) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | new_cpu,
-					   task_slice(p), enq_flags);
+			scx_bpf_dsq_insert_vtime(p, cpu_dsq(new_cpu), task_slice(p),
+						 task_dl(p, tctx), enq_flags);
 			__sync_fetch_and_add(&nr_event_dispatches, 1);
 
 			if (new_cpu != prev_cpu || !scx_bpf_task_running(p))
@@ -1258,7 +1311,8 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 		else
 			cpu = pick_idle_cpu(p, prev_cpu, -1, 0, true);
 		if (cpu >= 0) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, task_slice(p), enq_flags);
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
+					   task_slice(p), enq_flags);
 			if (cpu != prev_cpu || !scx_bpf_task_running(p))
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return;
@@ -1266,20 +1320,21 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 	}
 
 	/*
-	 * Keep using the same CPU if that CPU is not busy.
+	 * Keep using the same CPU's per-CPU DSQ if that CPU is not busy.
 	 */
 	if (!is_cpu_busy(prev_cpu) &&
 	    (is_primary_cpu(prev_cpu) || is_pcpu_task(p))) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | prev_cpu, task_slice(p), enq_flags);
+		scx_bpf_dsq_insert_vtime(p, cpu_dsq(prev_cpu), task_slice(p),
+					 task_dl(p, tctx), enq_flags);
 		if (task_should_migrate(p, enq_flags))
 			scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
 		return;
 	}
 
 	/*
-	 * Dispatch the task to the shared DSQ.
+	 * Dispatch the task to the node (or shared) DSQ.
 	 */
-	scx_bpf_dsq_insert_vtime(p, shared_dsq(prev_cpu),
+	scx_bpf_dsq_insert_vtime(p, node_dsq(prev_cpu),
 				 task_slice(p), task_dl(p, tctx), enq_flags);
 
 	if (task_should_migrate(p, enq_flags))
@@ -1288,20 +1343,27 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 
 void BPF_STRUCT_OPS(cosmos_dispatch, s32 cpu, struct task_struct *prev)
 {
-	/*
-	 * Check if the there's any task waiting in the shared DSQ and
-	 * dispatch.
-	 */
-	if (scx_bpf_dsq_move_to_local(shared_dsq(cpu)))
-		return;
+	struct task_struct *p = __COMPAT_scx_bpf_dsq_peek(cpu_dsq(cpu));
+	struct task_struct *q = __COMPAT_scx_bpf_dsq_peek(node_dsq(cpu));
 
 	/*
-	 * If the previous task expired its time slice, but no other task
-	 * wants to run on this CPU, give it another time slot if the CPU
-	 * is on the primary domain.
+	 * Consume the first task from either the per-CPU DSQ or the node
+	 * DSQ, picking the one with the minimum deadline that can run on
+	 * @cpu.
 	 */
-	if (prev && (prev->scx.flags & SCX_TASK_QUEUED) &&
-	    (is_primary_cpu(cpu) || prev->nr_cpus_allowed == 1))
+	if (!is_deadline_min(q, p)) {
+		if (consume_first_task(cpu_dsq(cpu), p) || consume_first_task(node_dsq(cpu), q))
+			return;
+	} else {
+		if (consume_first_task(node_dsq(cpu), q) || consume_first_task(cpu_dsq(cpu), p))
+			return;
+	}
+
+	/*
+	 * If the current task expired its time slice and no other task wants
+	 * to run, replenish its time slice and let it run for another round.
+	 */
+	if (prev && keep_running(prev, cpu))
 		prev->scx.slice = task_slice(prev);
 }
 
@@ -1485,20 +1547,31 @@ out_unlock:
 s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init)
 {
 	int err;
-	int cpu;
+	int cpu, node;
 	struct cpu_ctx *cctx;
 
 	nr_cpu_ids = scx_bpf_nr_cpu_ids();
 
 	/*
-	 * Create separate per-node DSQs if NUMA optimization is enabled,
-	 * otherwise use a single shared DSQ.
+	 * Create per-CPU DSQs.
+	 */
+	bpf_for(cpu, 0, nr_cpu_ids) {
+		node = numa_enabled ? cpu_node(cpu) : -1;
+		if (node < 0)
+			node = -1;
+		err = scx_bpf_create_dsq(cpu_dsq(cpu), node);
+		if (err) {
+			scx_bpf_error("failed to create per-CPU DSQ %d: %d", cpu, err);
+			return err;
+		}
+	}
+
+	/*
+	 * Create per-node DSQs if NUMA is enabled, otherwise a single shared DSQ.
 	 */
 	if (numa_enabled) {
-		int node;
-
 		bpf_for(node, 0, nr_node_ids) {
-			err = scx_bpf_create_dsq(node, node);
+			err = scx_bpf_create_dsq(nr_cpu_ids + node, node);
 			if (err) {
 				scx_bpf_error("failed to create node DSQ %d: %d", node, err);
 				return err;
@@ -1510,7 +1583,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init)
 			}
 		}
 	} else {
-		err = scx_bpf_create_dsq(SHARED_DSQ, -1);
+		err = scx_bpf_create_dsq(nr_cpu_ids, -1);
 		if (err) {
 			scx_bpf_error("failed to create shared DSQ: %d", err);
 			return err;
