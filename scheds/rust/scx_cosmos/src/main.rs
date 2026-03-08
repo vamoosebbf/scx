@@ -539,71 +539,34 @@ pub fn parse_cpu_list(optarg: &str) -> Result<Vec<usize>, String> {
 /// Initial value for the dynamic threshold (in BPF units).
 const DYNAMIC_THRESHOLD_INIT_VALUE: u64 = 1000;
 
-/// Target event rate (per second) above which we consider migrations/sticky dispatches too high.
-const DYNAMIC_THRESHOLD_RATE_HIGH: f64 = 4000.0;
+/// Scale from event rate (per second) to threshold: threshold = rate * RATE_SCALE.
+const DYNAMIC_THRESHOLD_RATE_SCALE: f64 = 0.33;
 
-/// Target event rate (per second) below which we consider migrations/sticky dispatches too low.
-const DYNAMIC_THRESHOLD_RATE_LOW: f64 = 2000.0;
-
-/// Hysteresis band: rate must move by this fraction beyond the target bounds before we act.
-/// This prevents oscillation when the rate hovers near the threshold boundaries.
-const DYNAMIC_THRESHOLD_HYSTERESIS: f64 = 0.1;
-
-/// EMA smoothing factor (alpha). Higher values give more weight to recent samples.
-/// 0.3 provides good balance between responsiveness and stability.
-const DYNAMIC_THRESHOLD_EMA_ALPHA: f64 = 0.3;
-
-/// Minimum scale factor when just outside the target band (slow convergence near optimal).
-const DYNAMIC_THRESHOLD_SCALE_MIN: f64 = 0.0001;
-
-/// Maximum scale factor when far from target (fast convergence when initial threshold is way off).
-const DYNAMIC_THRESHOLD_SCALE_MAX: f64 = 1000.0;
-
-/// Slope for "too high" case: scale grows with (rate/HIGH - 1) so we step much harder when rate is
-/// many times over target.
-const DYNAMIC_THRESHOLD_SLOPE_HIGH: f64 = 0.35;
-
-/// Slope for "too low" case: scale grows with deficit so we step harder when rate is near zero.
-const DYNAMIC_THRESHOLD_SLOPE_LOW: f64 = 0.58;
+/// Minimum threshold.
+const DYNAMIC_THRESHOLD_MIN: u64 = 1;
 
 /// Minimum interval between NVML GPU PID syncs. Kept separate from CPU polling so that fast
 /// polling (e.g. 100 ms) does not trigger expensive NVML calls every tick.
 const GPU_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
-/// State for EMA-based dynamic threshold adjustment with hysteresis.
-///
-/// This struct maintains the smoothed rate estimate and tracks whether we're
-/// currently in an adjustment state (raising or lowering threshold) to implement
-/// hysteresis and prevent oscillation.
+/// State for rate-proportional dynamic threshold: threshold = rate * scale.
 #[derive(Debug, Clone)]
 struct DynamicThresholdState {
     /// Current threshold value.
     threshold: u64,
-    /// EMA-smoothed rate estimate.
-    smoothed_rate: f64,
     /// Previous raw counter value for delta calculation.
     prev_counter: u64,
-    /// Whether the EMA has been initialized with a valid sample.
-    initialized: bool,
-    /// Current adjustment direction: None (stable), Some(true) = raising, Some(false) = lowering.
-    /// Used for hysteresis: once we start adjusting in a direction, we continue until
-    /// the rate crosses back into the stable band with hysteresis margin.
-    adjustment_direction: Option<bool>,
 }
 
 impl DynamicThresholdState {
-    /// Create a new dynamic threshold state with the given initial threshold.
     fn new(initial_threshold: u64) -> Self {
         Self {
             threshold: initial_threshold,
-            smoothed_rate: 0.0,
             prev_counter: 0,
-            initialized: false,
-            adjustment_direction: None,
         }
     }
 
-    /// Update the state with a new counter sample and elapsed time.
+    /// Update with a new counter sample; threshold = rate * RATE_SCALE (bigger rate -> bigger threshold).
     /// Returns the new threshold if it changed, or None if unchanged.
     fn update(
         &mut self,
@@ -616,113 +579,24 @@ impl DynamicThresholdState {
             return None;
         }
 
-        // Calculate instantaneous rate.
         let delta = counter.saturating_sub(self.prev_counter);
         self.prev_counter = counter;
-        let raw_rate = delta as f64 / elapsed_secs;
+        let rate = delta as f64 / elapsed_secs;
 
-        // Update EMA.
-        if self.initialized {
-            self.smoothed_rate = DYNAMIC_THRESHOLD_EMA_ALPHA * raw_rate
-                + (1.0 - DYNAMIC_THRESHOLD_EMA_ALPHA) * self.smoothed_rate;
-        } else {
-            // First sample: initialize EMA directly.
-            self.smoothed_rate = raw_rate;
-            self.initialized = true;
-        }
-
-        // Determine if we should adjust the threshold using hysteresis.
-        let rate = self.smoothed_rate;
         let old_threshold = self.threshold;
+        self.threshold = ((rate * DYNAMIC_THRESHOLD_RATE_SCALE).round() as u64)
+            .max(DYNAMIC_THRESHOLD_MIN);
 
-        // Calculate hysteresis-adjusted bounds based on current state.
-        let (effective_high, effective_low) = match self.adjustment_direction {
-            Some(true) => {
-                // Currently raising threshold: need rate to drop below LOW - hysteresis to stop.
-                (
-                    DYNAMIC_THRESHOLD_RATE_HIGH,
-                    DYNAMIC_THRESHOLD_RATE_LOW * (1.0 - DYNAMIC_THRESHOLD_HYSTERESIS),
-                )
-            }
-            Some(false) => {
-                // Currently lowering threshold: need rate to rise above HIGH + hysteresis to stop.
-                (
-                    DYNAMIC_THRESHOLD_RATE_HIGH * (1.0 + DYNAMIC_THRESHOLD_HYSTERESIS),
-                    DYNAMIC_THRESHOLD_RATE_LOW,
-                )
-            }
-            None => {
-                // Stable state: need rate to exceed bounds + hysteresis to start adjusting.
-                (
-                    DYNAMIC_THRESHOLD_RATE_HIGH * (1.0 + DYNAMIC_THRESHOLD_HYSTERESIS),
-                    DYNAMIC_THRESHOLD_RATE_LOW * (1.0 - DYNAMIC_THRESHOLD_HYSTERESIS),
-                )
-            }
-        };
-
-        // Determine new adjustment direction.
-        let new_direction = if rate > effective_high {
-            Some(true) // Rate too high, raise threshold.
-        } else if rate < effective_low && rate >= 0.0 {
-            Some(false) // Rate too low, lower threshold.
-        } else {
-            // Rate in stable band (considering hysteresis).
-            if self.adjustment_direction.is_some() {
-                // We were adjusting; check if we should stop.
-                if rate >= DYNAMIC_THRESHOLD_RATE_LOW && rate <= DYNAMIC_THRESHOLD_RATE_HIGH {
-                    None // Back in target band, stop adjusting.
-                } else {
-                    self.adjustment_direction // Continue current direction.
-                }
-            } else {
-                None // Already stable.
-            }
-        };
-
-        // Apply adjustment if we have a direction.
-        if let Some(raising) = new_direction {
-            let scale = Self::compute_scale(rate, raising);
-            let factor = if raising { 1.0 + scale } else { 1.0 - scale };
-            let new_threshold = ((self.threshold as f64) * factor).round() as u64;
-            self.threshold = new_threshold.clamp(1, u64::MAX);
-        }
-
-        self.adjustment_direction = new_direction;
-
-        // Return new threshold only if it changed.
         if self.threshold != old_threshold {
             if verbose {
                 info!(
-                    "{}: {} -> {} (smoothed rate {:.1}/s, raw {:.1}/s, dir {:?})",
-                    name,
-                    old_threshold,
-                    self.threshold,
-                    self.smoothed_rate,
-                    raw_rate,
-                    self.adjustment_direction
+                    "{}: {} -> {} (rate {:.1}/s)",
+                    name, old_threshold, self.threshold, rate
                 );
             }
             Some(self.threshold)
         } else {
             None
-        }
-    }
-
-    /// Compute the scale factor for threshold adjustment based on how far the rate
-    /// is from the target band.
-    fn compute_scale(rate: f64, too_high: bool) -> f64 {
-        if too_high {
-            let excess = ((rate / DYNAMIC_THRESHOLD_RATE_HIGH) - 1.0).max(0.0);
-            let scale =
-                DYNAMIC_THRESHOLD_SCALE_MIN + DYNAMIC_THRESHOLD_SLOPE_HIGH * excess.min(4.0);
-            scale.min(DYNAMIC_THRESHOLD_SCALE_MAX)
-        } else {
-            if rate <= 0.0 {
-                return DYNAMIC_THRESHOLD_SCALE_MAX;
-            }
-            let deficit = (DYNAMIC_THRESHOLD_RATE_LOW - rate) / DYNAMIC_THRESHOLD_RATE_LOW;
-            let t = deficit.clamp(0.0, 1.0);
-            DYNAMIC_THRESHOLD_SCALE_MIN + DYNAMIC_THRESHOLD_SLOPE_LOW * t
         }
     }
 }
@@ -1291,44 +1165,28 @@ impl<'a> Scheduler<'a> {
 
                 // Update dynamic perf thresholds using EMA + hysteresis.
                 let elapsed_secs = last_update.elapsed().as_secs_f64();
+                let bss = self.skel.maps.bss_data.as_mut().unwrap();
 
                 // Update migration threshold state if dynamic mode is enabled.
                 if let Some(ref mut state) = self.perf_threshold_state {
-                    let nr_event = self
-                        .skel
-                        .maps
-                        .bss_data
-                        .as_ref()
-                        .unwrap()
-                        .nr_event_dispatches;
+                    let nr_event = bss.nr_event_dispatches;
                     if let Some(new_thresh) =
                         state.update(nr_event, elapsed_secs, self.opts.verbose, "perf_threshold")
                     {
-                        self.skel.maps.bss_data.as_mut().unwrap().perf_threshold = new_thresh;
+                        bss.perf_threshold = new_thresh;
                     }
                 }
 
                 // Update sticky threshold state if dynamic mode is enabled.
                 if let Some(ref mut state) = self.perf_sticky_threshold_state {
-                    let nr_sticky = self
-                        .skel
-                        .maps
-                        .bss_data
-                        .as_ref()
-                        .unwrap()
-                        .nr_ev_sticky_dispatches;
+                    let nr_sticky = bss.nr_ev_sticky_dispatches;
                     if let Some(new_thresh) = state.update(
                         nr_sticky,
                         elapsed_secs,
                         self.opts.verbose,
                         "perf_sticky_threshold",
                     ) {
-                        self.skel
-                            .maps
-                            .bss_data
-                            .as_mut()
-                            .unwrap()
-                            .perf_sticky_threshold = new_thresh;
+                        bss.perf_sticky_threshold = new_thresh;
                     }
                 }
 
