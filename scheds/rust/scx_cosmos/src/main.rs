@@ -584,8 +584,8 @@ impl DynamicThresholdState {
         let rate = delta as f64 / elapsed_secs;
 
         let old_threshold = self.threshold;
-        self.threshold = ((rate * DYNAMIC_THRESHOLD_RATE_SCALE).round() as u64)
-            .max(DYNAMIC_THRESHOLD_MIN);
+        self.threshold =
+            ((rate * DYNAMIC_THRESHOLD_RATE_SCALE).round() as u64).max(DYNAMIC_THRESHOLD_MIN);
 
         if self.threshold != old_threshold {
             if verbose {
