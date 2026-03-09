@@ -193,6 +193,7 @@ struct task_ctx {
 	u64 last_woke_at;
 	u64 perf_events;
 	u64 perf_sticky_events;
+	u64 last_migrated_at;
 };
 
 struct {
@@ -1115,6 +1116,7 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 {
 	const struct task_struct *current = (void *)bpf_get_current_task_btf();
 	struct task_ctx *tctx;
+	u64 now = scx_bpf_now();
 	bool is_busy = is_cpu_busy(prev_cpu);
 	s32 cpu, this_cpu = bpf_get_smp_processor_id();
 	bool is_this_cpu_allowed = bpf_cpumask_test_cpu(this_cpu, p->cpus_ptr);
@@ -1156,6 +1158,7 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 		if (cpu >= 0) {
 			__sync_fetch_and_add(&nr_gpu_dispatches, 1);
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p), 0);
+			tctx->last_migrated_at = now;
 			return cpu;
 		}
 	}
@@ -1174,12 +1177,14 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 	 * If the task exceeds the perf migration threshold, bounce it to
 	 * the least event-busy CPU.
 	 */
-	if (is_event_heavy(tctx)) {
+	if (is_event_heavy(tctx) &&
+	    time_delta(now, tctx->last_migrated_at) > task_slice(p)) {
 		__sync_fetch_and_add(&nr_event_dispatches, 1);
 		new_cpu = pick_least_busy_event_cpu(p, prev_cpu, tctx);
 		if (new_cpu >= 0) {
 			scx_bpf_dsq_insert_vtime(p, cpu_dsq(new_cpu), task_slice(p),
 						task_dl(p, tctx), 0);
+			tctx->last_migrated_at = now;
 			return new_cpu;
 		}
 	}
@@ -1190,11 +1195,13 @@ s32 BPF_STRUCT_OPS(cosmos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 w
 	 */
 	cpu = pick_idle_cpu(p, prev_cpu, is_this_cpu_allowed ? this_cpu : -1,
 			    wake_flags, false);
-	if (cpu >= 0)
+	if (cpu >= 0) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p), 0);
-	else if (!is_busy)
+		tctx->last_migrated_at = now;
+	} else if (!is_busy) {
 		scx_bpf_dsq_insert_vtime(p, cpu_dsq(prev_cpu), task_slice(p),
 					task_dl(p, tctx), 0);
+	}
 
 	return cpu >= 0 ? cpu : prev_cpu;
 }
@@ -1235,6 +1242,7 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	s32 prev_cpu = scx_bpf_task_cpu(p), cpu;
 	int node = cpu_node(prev_cpu);
+	u64 now = scx_bpf_now();
 	struct task_ctx *tctx;
 	int new_cpu;
 
@@ -1260,6 +1268,7 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 					   task_slice(p), 0);
 			if (cpu != prev_cpu || !scx_bpf_task_running(p))
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+			tctx->last_migrated_at = now;
 			return;
 		}
 	}
@@ -1287,7 +1296,8 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 	 * Immediately dispatch migration event-heavy tasks to a new CPU's
 	 * per-CPU DSQ (if the task is allowed to migrate).
 	 */
-	if (is_event_heavy(tctx) && !is_pcpu_task(p)) {
+	if (is_event_heavy(tctx) && !is_pcpu_task(p) &&
+	    time_delta(now, tctx->last_migrated_at) > task_slice(p)) {
 		new_cpu = pick_least_busy_event_cpu(p, prev_cpu, tctx);
 		if (new_cpu >= 0) {
 			scx_bpf_dsq_insert_vtime(p, cpu_dsq(new_cpu), task_slice(p),
@@ -1296,6 +1306,8 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 
 			if (new_cpu != prev_cpu || !scx_bpf_task_running(p))
 				scx_bpf_kick_cpu(new_cpu, SCX_KICK_IDLE);
+			if (new_cpu != prev_cpu)
+				tctx->last_migrated_at = now;
 			return;
 		}
 	}
@@ -1315,6 +1327,8 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 					   task_slice(p), enq_flags);
 			if (cpu != prev_cpu || !scx_bpf_task_running(p))
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+			if (cpu != prev_cpu)
+				tctx->last_migrated_at = now;
 			return;
 		}
 	}
